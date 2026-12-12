@@ -1,0 +1,57 @@
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+import app
+
+
+class WalletApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tempdir = tempfile.TemporaryDirectory()
+        app.DB_PATH = os.path.join(cls.tempdir.name, "test.sqlite3")
+        app.initialize()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tempdir.cleanup()
+
+    def new_account(self):
+        return app.create_account()["id"]
+
+    def test_transfer_succeeds_and_moves_exact_amount(self):
+        source, destination = self.new_account(), self.new_account()
+        app.deposit(source, 1000)
+        result = app.transfer(source, destination, 375)
+        self.assertEqual(result["source"]["balance_paise"], 625)
+        self.assertEqual(result["destination"]["balance_paise"], 375)
+
+    def test_transfer_without_funds_is_refused_without_balance_changes(self):
+        source, destination = self.new_account(), self.new_account()
+        with self.assertRaises(app.ApiError) as error:
+            app.transfer(source, destination, 1)
+        self.assertEqual(error.exception.status, 409)
+        with app.connect() as db:
+            self.assertEqual(app.account(db, source)["balance_paise"], 0)
+            self.assertEqual(app.account(db, destination)["balance_paise"], 0)
+
+    def test_idempotency_and_concurrent_transfers_preserve_total(self):
+        source, a, b = self.new_account(), self.new_account(), self.new_account()
+        app.deposit(source, 100)
+        app.transfer(source, a, 40, "once")
+        app.transfer(source, a, 40, "once")
+
+        def move(destination):
+            return app.transfer(source, destination, 20)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(move, (a, b)))
+        with app.connect() as db:
+            balances = [app.account(db, i)["balance_paise"] for i in (source, a, b)]
+        self.assertEqual(sum(balances), 100)
+        self.assertEqual(balances, [20, 60, 20])
+
+
+if __name__ == "__main__":
+    unittest.main()

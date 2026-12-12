@@ -1,0 +1,30 @@
+# Small wallet API
+
+A small Python 3 wallet service. Balances and amounts are integer paise. SQLite persists data across restarts; transfer updates run in a write transaction so concurrent transfers cannot spend the same funds.
+
+## Run
+
+```sh
+python3 app.py
+```
+
+The API listens at `http://127.0.0.1:8000`. Set `PORT` to change the port or `WALLET_DB` to choose the SQLite file.
+
+## Endpoints
+
+- `POST /accounts` — create an account; returns `id` and `balance_paise`.
+- `POST /accounts/{id}/deposit` — JSON `{"amount_paise": 500}`.
+- `POST /transfers` — JSON `{"source_id": 1, "destination_id": 2, "amount_paise": 125}`.
+- `GET /accounts/{id}` — read an account and its balance.
+
+Transfers with an `Idempotency-Key` header are applied once; a retry returns the original result. Errors use a JSON `error` field. Insufficient funds returns HTTP 409.
+
+## Check
+
+```sh
+python3 -m unittest -v
+```
+
+## One thing I'd change
+
+For a larger service, I would add authentication and request-level authorization so clients can access only their own accounts.
