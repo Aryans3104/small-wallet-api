@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: small-wallet-api
+    runtime: python
+    plan: free
+    buildCommand: python -m py_compile app.py
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: WALLET_HOST
+        value: 0.0.0.0

@@ -10,6 +10,10 @@ python3 app.py
 
 The API listens at `http://127.0.0.1:8000`. Set `PORT` to change the port, `WALLET_HOST` to change the bind address, or `WALLET_DB` to choose the SQLite file. `POST /accounts` needs no request body.
 
+## Public demo deployment
+
+The repository includes a Render Blueprint in `render.yaml`. Create a Blueprint deployment from this repository to get a public HTTPS URL. The free web service sleeps after 15 minutes without traffic and takes about a minute to wake; its local SQLite file is lost on sleep, restart, or redeploy, so the demo starts with empty accounts again. The API has no authentication and is intended only for fake-balance demonstrations. Persistent disk storage requires paid compute.
+
 ## Endpoints
 
 - `POST /accounts` — create an account; returns `id` and `balance_paise`.
