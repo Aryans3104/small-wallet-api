@@ -16,8 +16,8 @@ MAX_INTEGER = 2**63 - 1
 def connect():
     db = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
     try:
+        db.execute("PRAGMA foreign_keys = ON")
         yield db
         if db.in_transaction:
             db.commit()
@@ -31,6 +31,7 @@ def connect():
 
 def initialize():
     with connect() as db:
+        db.execute("PRAGMA journal_mode = WAL")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +121,42 @@ def transfer(source, destination, amount, key=None):
         return result
 
 
+def dispatch(method, path, data=None, headers=None):
+    """Route an HTTP request and return its status and JSON response body."""
+    path = urlparse(path).path.rstrip("/") or "/"
+    parts = path.strip("/").split("/")
+    headers = headers or {}
+
+    try:
+        if method == "GET" and path == "/health":
+            return 200, {"status": "ok"}
+        if method == "GET" and len(parts) == 2 and parts[0] == "accounts":
+            try:
+                account_id = int(parts[1])
+            except ValueError:
+                raise ApiError(400, "Account id must be an integer")
+            with connect() as db:
+                return 200, account(db, account_id)
+        if method == "POST" and path == "/accounts":
+            return 201, create_account()
+        if method == "POST" and len(parts) == 3 and parts[0] == "accounts" and parts[2] == "deposit":
+            if not isinstance(data, dict):
+                raise ApiError(400, "Request body must be a JSON object")
+            try:
+                account_id = int(parts[1])
+            except ValueError:
+                raise ApiError(400, "Account id must be an integer")
+            return 200, deposit(account_id, data.get("amount_paise"))
+        if method == "POST" and path == "/transfers":
+            if not isinstance(data, dict):
+                raise ApiError(400, "Request body must be a JSON object")
+            return 200, transfer(data.get("source_id"), data.get("destination_id"),
+                                 data.get("amount_paise"), headers.get("Idempotency-Key"))
+        raise ApiError(404, "Route not found")
+    except ApiError as exc:
+        return exc.status, {"error": exc.message}
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, payload):
         data = json.dumps(payload).encode()
@@ -136,41 +173,22 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Request body must be valid JSON")
 
     def do_GET(self):
-        parts = urlparse(self.path).path.strip("/").split("/")
-        try:
-            if len(parts) == 2 and parts[0] == "accounts":
-                with connect() as db:
-                    result = account(db, int(parts[1]))
-                self.send_json(200, result)
-            else:
-                raise ApiError(404, "Route not found")
-        except ValueError:
-            self.send_json(400, {"error": "Account id must be an integer"})
-        except ApiError as exc:
-            self.send_json(exc.status, {"error": exc.message})
+        status, result = dispatch("GET", self.path)
+        self.send_json(status, result)
 
     def do_POST(self):
-        parts = urlparse(self.path).path.strip("/").split("/")
         try:
-            if self.path.rstrip("/") == "/accounts":
-                self.send_json(201, create_account())
-                return
-            data = self.body()
-            if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "deposit":
-                result = deposit(int(parts[1]), data.get("amount_paise"))
-                self.send_json(200, result)
-            elif self.path.rstrip("/") == "/transfers":
-                result = transfer(data.get("source_id"), data.get("destination_id"),
-                                  data.get("amount_paise"), self.headers.get("Idempotency-Key"))
-                self.send_json(200, result)
-            else:
-                raise ApiError(404, "Route not found")
-        except ValueError:
-            self.send_json(400, {"error": "Account ids must be integers"})
-        except AttributeError:
-            self.send_json(400, {"error": "Request body must be a JSON object"})
+            route = urlparse(self.path).path.rstrip("/") or "/"
+            parts = route.strip("/").split("/")
+            needs_body = route == "/transfers" or (
+                len(parts) == 3 and parts[0] == "accounts" and parts[2] == "deposit"
+            )
+            body = self.body() if needs_body else None
         except ApiError as exc:
             self.send_json(exc.status, {"error": exc.message})
+            return
+        status, result = dispatch("POST", self.path, body, self.headers)
+        self.send_json(status, result)
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args))

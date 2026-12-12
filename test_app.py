@@ -21,6 +21,37 @@ class WalletApiTests(unittest.TestCase):
     def new_account(self):
         return app.create_account()["id"]
 
+    def test_http_routes_return_expected_status_and_json(self):
+        status, source = app.dispatch("POST", "/accounts")
+        self.assertEqual(status, 201)
+        status, destination = app.dispatch("POST", "/accounts")
+        self.assertEqual(status, 201)
+
+        status, deposited = app.dispatch("POST", f"/accounts/{source['id']}/deposit",
+                                         {"amount_paise": 250})
+        self.assertEqual(status, 200)
+        self.assertEqual(deposited["balance_paise"], 250)
+
+        status, moved = app.dispatch("POST", "/transfers", {
+            "source_id": source["id"], "destination_id": destination["id"], "amount_paise": 100
+        }, {"Idempotency-Key": "route-test"})
+        self.assertEqual(status, 200)
+        self.assertEqual(moved["source"]["balance_paise"], 150)
+        self.assertEqual(moved["destination"]["balance_paise"], 100)
+
+        status, balance = app.dispatch("GET", f"/accounts/{destination['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(balance["balance_paise"], 100)
+        self.assertEqual(app.dispatch("GET", "/health"), (200, {"status": "ok"}))
+
+    def test_http_routes_return_json_errors(self):
+        status, error = app.dispatch("POST", "/transfers", {
+            "source_id": 99999, "destination_id": 99998, "amount_paise": 1
+        })
+        self.assertEqual(status, 404)
+        self.assertEqual(error, {"error": "Account not found"})
+        self.assertEqual(app.dispatch("GET", "/missing"), (404, {"error": "Route not found"}))
+
     def test_transfer_succeeds_and_moves_exact_amount(self):
         source, destination = self.new_account(), self.new_account()
         app.deposit(source, 1000)
