@@ -6,7 +6,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 DB_PATH = os.environ.get("WALLET_DB", "wallet.sqlite3")
 MAX_INTEGER = 2**63 - 1
@@ -43,6 +43,27 @@ def initialize():
                 request TEXT NOT NULL DEFAULT '',
                 response TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS transfers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL REFERENCES accounts(id),
+                destination_id INTEGER NOT NULL REFERENCES accounts(id),
+                amount_paise INTEGER NOT NULL CHECK(amount_paise > 0),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS transfers_source_history_idx
+                ON transfers(source_id, id DESC);
+            CREATE INDEX IF NOT EXISTS transfers_destination_history_idx
+                ON transfers(destination_id, id DESC);
+            CREATE TRIGGER IF NOT EXISTS transfers_no_update
+            BEFORE UPDATE ON transfers
+            BEGIN
+                SELECT RAISE(ABORT, 'transfer history is append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS transfers_no_delete
+            BEFORE DELETE ON transfers
+            BEGIN
+                SELECT RAISE(ABORT, 'transfer history is append-only');
+            END;
         """)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(idempotency)")}
         if "request" not in columns:
@@ -108,11 +129,13 @@ def transfer(source, destination, amount, key=None):
         raise ApiError(400, "Idempotency-Key must contain 1 to 255 characters")
     if source == destination:
         raise ApiError(400, "source and destination must differ")
-    request = json.dumps({
-        "source_id": source,
-        "destination_id": destination,
-        "amount_paise": amount,
-    }, sort_keys=True, separators=(",", ":"))
+    request = None
+    if key is not None:
+        request = json.dumps({
+            "source_id": source,
+            "destination_id": destination,
+            "amount_paise": amount,
+        }, sort_keys=True, separators=(",", ":"))
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if key is not None:
@@ -128,22 +151,71 @@ def transfer(source, destination, amount, key=None):
             raise ApiError(409, "Balance limit exceeded")
         source_after = change_balance(db, source, -amount)
         destination_after = change_balance(db, destination, amount)
-        result = {"source": source_after, "destination": destination_after}
+        if SQLITE_HAS_RETURNING:
+            cur = db.execute(
+                "INSERT INTO transfers(source_id,destination_id,amount_paise) VALUES(?,?,?) "
+                "RETURNING id, created_at",
+                (source, destination, amount),
+            )
+            row = cur.fetchone()
+            transfer_id, created_at = row["id"], row["created_at"]
+        else:
+            cur = db.execute(
+                "INSERT INTO transfers(source_id,destination_id,amount_paise) VALUES(?,?,?)",
+                (source, destination, amount),
+            )
+            transfer_id = cur.lastrowid
+            created_at = db.execute("SELECT created_at FROM transfers WHERE id=?",
+                                     (transfer_id,)).fetchone()["created_at"]
+        result = {"transfer_id": transfer_id, "created_at": created_at,
+                  "source": source_after, "destination": destination_after}
         if key is not None:
             db.execute("INSERT INTO idempotency(key,request,response) VALUES(?,?,?)",
                        (key, request, json.dumps(result)))
         return result
 
 
+def transaction_history(account_id, limit=20):
+    validate_account_id(account_id)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ApiError(400, "limit must be between 1 and 100")
+    with connect() as db:
+        account(db, account_id)
+        rows = db.execute("""
+            SELECT id, source_id, destination_id, amount_paise, created_at
+            FROM transfers
+            WHERE source_id=? OR destination_id=?
+            ORDER BY id DESC
+            LIMIT ?
+        """, (account_id, account_id, limit)).fetchall()
+    return [{
+        "transfer_id": row["id"],
+        "direction": "outgoing" if row["source_id"] == account_id else "incoming",
+        "counterparty_id": row["destination_id"] if row["source_id"] == account_id else row["source_id"],
+        "amount_paise": row["amount_paise"],
+        "created_at": row["created_at"],
+    } for row in rows]
+
+
 def dispatch(method, path, data=None, headers=None):
     """Route an HTTP request and return its status and JSON response body."""
-    path = urlparse(path).path.rstrip("/") or "/"
+    parsed = urlparse(path)
+    query = parse_qs(parsed.query)
+    path = parsed.path.rstrip("/") or "/"
     parts = path.strip("/").split("/")
     headers = headers or {}
 
     try:
         if method == "GET" and path == "/health":
             return 200, {"status": "ok"}
+        if method == "GET" and len(parts) == 3 and parts[0] == "accounts" and parts[2] == "transactions":
+            try:
+                account_id = int(parts[1])
+                limit = int(query.get("limit", ["20"])[0])
+            except ValueError:
+                raise ApiError(400, "account id and limit must be integers")
+            return 200, {"account_id": account_id,
+                         "transactions": transaction_history(account_id, limit)}
         if method == "GET" and len(parts) == 2 and parts[0] == "accounts":
             try:
                 account_id = int(parts[1])
