@@ -8,7 +8,7 @@ A small Python 3 wallet service. Balances and amounts are integer paise. SQLite 
 python3 app.py
 ```
 
-The API listens at `http://127.0.0.1:8000`. Set `PORT` to change the port or `WALLET_DB` to choose the SQLite file.
+The API listens at `http://127.0.0.1:8000`. Set `PORT` to change the port, `WALLET_HOST` to change the bind address, or `WALLET_DB` to choose the SQLite file. `POST /accounts` needs no request body.
 
 ## Endpoints
 
@@ -17,7 +17,7 @@ The API listens at `http://127.0.0.1:8000`. Set `PORT` to change the port or `WA
 - `POST /transfers` — JSON `{"source_id": 1, "destination_id": 2, "amount_paise": 125}`.
 - `GET /accounts/{id}` — read an account and its balance.
 
-Transfers with an `Idempotency-Key` header are applied once; a retry returns the original result. Errors use a JSON `error` field. Insufficient funds returns HTTP 409.
+Transfers with an `Idempotency-Key` header are applied once; a retry returns the original result. IDs and amounts must be positive integers expressed in paise. Errors use a JSON `error` field: invalid input returns HTTP 400, missing accounts return 404, and insufficient funds or an account balance limit return 409.
 
 ## Check
 

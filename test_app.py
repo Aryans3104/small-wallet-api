@@ -36,6 +36,20 @@ class WalletApiTests(unittest.TestCase):
             self.assertEqual(app.account(db, source)["balance_paise"], 0)
             self.assertEqual(app.account(db, destination)["balance_paise"], 0)
 
+    def test_invalid_ids_and_integer_overflow_are_rejected(self):
+        with self.assertRaises(app.ApiError) as error:
+            app.deposit("1", 10)
+        self.assertEqual(error.exception.status, 400)
+
+        account_id = self.new_account()
+        with app.connect() as db:
+            db.execute("UPDATE accounts SET balance_paise=? WHERE id=?", (app.MAX_INTEGER, account_id))
+        with self.assertRaises(app.ApiError) as error:
+            app.deposit(account_id, 1)
+        self.assertEqual(error.exception.status, 409)
+        with app.connect() as db:
+            self.assertEqual(app.account(db, account_id)["balance_paise"], app.MAX_INTEGER)
+
     def test_idempotency_and_concurrent_transfers_preserve_total(self):
         source, a, b = self.new_account(), self.new_account(), self.new_account()
         app.deposit(source, 100)

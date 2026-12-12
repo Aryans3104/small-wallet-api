@@ -4,17 +4,29 @@
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 DB_PATH = os.environ.get("WALLET_DB", "wallet.sqlite3")
+MAX_INTEGER = 2**63 - 1
 
 
+@contextmanager
 def connect():
     db = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
-    return db
+    try:
+        yield db
+        if db.in_transaction:
+            db.commit()
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def initialize():
@@ -36,7 +48,13 @@ class ApiError(Exception):
         self.status, self.message = status, message
 
 
+def validate_account_id(account_id):
+    if type(account_id) is not int or account_id <= 0:
+        raise ApiError(400, "account id must be a positive integer")
+
+
 def account(db, account_id):
+    validate_account_id(account_id)
     row = db.execute("SELECT id, balance_paise FROM accounts WHERE id=?", (account_id,)).fetchone()
     if row is None:
         raise ApiError(404, "Account not found")
@@ -50,33 +68,42 @@ def create_account():
 
 
 def deposit(account_id, amount):
-    if type(amount) is not int or amount <= 0:
+    validate_account_id(account_id)
+    if type(amount) is not int or amount <= 0 or amount > MAX_INTEGER:
         raise ApiError(400, "amount_paise must be a positive integer")
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        account(db, account_id)
+        current = account(db, account_id)
+        if current["balance_paise"] > MAX_INTEGER - amount:
+            raise ApiError(409, "Balance limit exceeded")
         db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (amount, account_id))
         return account(db, account_id)
 
 
 def transfer(source, destination, amount, key=None):
-    if type(amount) is not int or amount <= 0:
+    validate_account_id(source)
+    validate_account_id(destination)
+    if type(amount) is not int or amount <= 0 or amount > MAX_INTEGER:
         raise ApiError(400, "amount_paise must be a positive integer")
+    if key is not None and (not key or len(key) > 255):
+        raise ApiError(400, "Idempotency-Key must contain 1 to 255 characters")
     if source == destination:
         raise ApiError(400, "source and destination must differ")
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        if key:
+        if key is not None:
             saved = db.execute("SELECT response FROM idempotency WHERE key=?", (key,)).fetchone()
             if saved:
                 return json.loads(saved["response"])
         src, dst = account(db, source), account(db, destination)
         if src["balance_paise"] < amount:
             raise ApiError(409, "Insufficient funds")
+        if dst["balance_paise"] > MAX_INTEGER - amount:
+            raise ApiError(409, "Balance limit exceeded")
         db.execute("UPDATE accounts SET balance_paise=balance_paise-? WHERE id=?", (amount, source))
         db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (amount, destination))
         result = {"source": account(db, source), "destination": account(db, destination)}
-        if key:
+        if key is not None:
             db.execute("INSERT INTO idempotency(key,response) VALUES(?,?)", (key, json.dumps(result)))
         return result
 
@@ -113,10 +140,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parts = urlparse(self.path).path.strip("/").split("/")
         try:
-            data = self.body()
             if self.path.rstrip("/") == "/accounts":
                 self.send_json(201, create_account())
-            elif len(parts) == 3 and parts[0] == "accounts" and parts[2] == "deposit":
+                return
+            data = self.body()
+            if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "deposit":
                 result = deposit(int(parts[1]), data.get("amount_paise"))
                 self.send_json(200, result)
             elif self.path.rstrip("/") == "/transfers":
