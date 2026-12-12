@@ -40,3 +40,22 @@ For a local throughput sample, run `python3 benchmark.py --transfers 1000`. It u
 ## One thing I'd change
 
 For a larger service, I would add authentication and request-level authorization so clients can access only their own accounts.
+
+
+## Try it with curl
+
+This shell example creates two accounts, deposits 1,000 paise, transfers 250 paise, then reads the source balance and history.
+
+```sh
+BASE_URL=${BASE_URL:-http://127.0.0.1:8000}
+source=$(curl -sS -X POST "$BASE_URL/accounts")
+destination=$(curl -sS -X POST "$BASE_URL/accounts")
+source_id=$(printf '%s' "$source" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+destination_id=$(printf '%s' "$destination" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -sS -X POST "$BASE_URL/accounts/$source_id/deposit" -H 'Content-Type: application/json' -d '{"amount_paise":1000}'
+curl -sS -X POST "$BASE_URL/transfers" -H 'Content-Type: application/json' -H "Idempotency-Key: $(python3 -c 'import uuid; print(uuid.uuid4())')" -d "{\"source_id\":$source_id,\"destination_id\":$destination_id,\"amount_paise\":250}"
+curl -sS "$BASE_URL/accounts/$source_id"
+curl -sS "$BASE_URL/accounts/$source_id/transactions?limit=20"
+```
+
+For the live demo, prefix the block with `BASE_URL=https://small-wallet-api-iv7q.onrender.com`. Free demo data may reset after sleep or restart.
