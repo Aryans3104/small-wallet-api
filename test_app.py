@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -50,11 +51,27 @@ class WalletApiTests(unittest.TestCase):
         with app.connect() as db:
             self.assertEqual(app.account(db, account_id)["balance_paise"], app.MAX_INTEGER)
 
+    def test_existing_idempotency_table_is_migrated(self):
+        path = os.path.join(self.tempdir.name, "legacy.sqlite3")
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE idempotency (key TEXT PRIMARY KEY, response TEXT NOT NULL)")
+        original_path, app.DB_PATH = app.DB_PATH, path
+        try:
+            app.initialize()
+            with app.connect() as db:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(idempotency)")}
+            self.assertIn("request", columns)
+        finally:
+            app.DB_PATH = original_path
+
     def test_idempotency_and_concurrent_transfers_preserve_total(self):
         source, a, b = self.new_account(), self.new_account(), self.new_account()
         app.deposit(source, 100)
         app.transfer(source, a, 40, "once")
         app.transfer(source, a, 40, "once")
+        with self.assertRaises(app.ApiError) as error:
+            app.transfer(source, b, 40, "once")
+        self.assertEqual(error.exception.status, 409)
 
         def move(destination):
             return app.transfer(source, destination, 20)

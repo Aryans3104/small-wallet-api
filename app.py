@@ -38,9 +38,13 @@ def initialize():
             );
             CREATE TABLE IF NOT EXISTS idempotency (
                 key TEXT PRIMARY KEY,
+                request TEXT NOT NULL DEFAULT '',
                 response TEXT NOT NULL
             );
         """)
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(idempotency)")}
+        if "request" not in columns:
+            db.execute("ALTER TABLE idempotency ADD COLUMN request TEXT NOT NULL DEFAULT ''")
 
 
 class ApiError(Exception):
@@ -89,11 +93,18 @@ def transfer(source, destination, amount, key=None):
         raise ApiError(400, "Idempotency-Key must contain 1 to 255 characters")
     if source == destination:
         raise ApiError(400, "source and destination must differ")
+    request = json.dumps({
+        "source_id": source,
+        "destination_id": destination,
+        "amount_paise": amount,
+    }, sort_keys=True, separators=(",", ":"))
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if key is not None:
-            saved = db.execute("SELECT response FROM idempotency WHERE key=?", (key,)).fetchone()
+            saved = db.execute("SELECT request, response FROM idempotency WHERE key=?", (key,)).fetchone()
             if saved:
+                if saved["request"] and saved["request"] != request:
+                    raise ApiError(409, "Idempotency-Key was already used for a different request")
                 return json.loads(saved["response"])
         src, dst = account(db, source), account(db, destination)
         if src["balance_paise"] < amount:
@@ -104,7 +115,8 @@ def transfer(source, destination, amount, key=None):
         db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (amount, destination))
         result = {"source": account(db, source), "destination": account(db, destination)}
         if key is not None:
-            db.execute("INSERT INTO idempotency(key,response) VALUES(?,?)", (key, json.dumps(result)))
+            db.execute("INSERT INTO idempotency(key,request,response) VALUES(?,?,?)",
+                       (key, request, json.dumps(result)))
         return result
 
 
