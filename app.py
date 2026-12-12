@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 DB_PATH = os.environ.get("WALLET_DB", "wallet.sqlite3")
 MAX_INTEGER = 2**63 - 1
+SQLITE_HAS_RETURNING = sqlite3.sqlite_version_info >= (3, 35, 0)
 
 
 @contextmanager
@@ -66,6 +67,20 @@ def account(db, account_id):
     return dict(row)
 
 
+def change_balance(db, account_id, delta):
+    if SQLITE_HAS_RETURNING:
+        row = db.execute(
+            "UPDATE accounts SET balance_paise=balance_paise+? WHERE id=? "
+            "RETURNING id, balance_paise",
+            (delta, account_id),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "Account not found")
+        return dict(row)
+    db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (delta, account_id))
+    return account(db, account_id)
+
+
 def create_account():
     with connect() as db:
         cur = db.execute("INSERT INTO accounts DEFAULT VALUES")
@@ -81,8 +96,7 @@ def deposit(account_id, amount):
         current = account(db, account_id)
         if current["balance_paise"] > MAX_INTEGER - amount:
             raise ApiError(409, "Balance limit exceeded")
-        db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (amount, account_id))
-        return account(db, account_id)
+        return change_balance(db, account_id, amount)
 
 
 def transfer(source, destination, amount, key=None):
@@ -112,9 +126,9 @@ def transfer(source, destination, amount, key=None):
             raise ApiError(409, "Insufficient funds")
         if dst["balance_paise"] > MAX_INTEGER - amount:
             raise ApiError(409, "Balance limit exceeded")
-        db.execute("UPDATE accounts SET balance_paise=balance_paise-? WHERE id=?", (amount, source))
-        db.execute("UPDATE accounts SET balance_paise=balance_paise+? WHERE id=?", (amount, destination))
-        result = {"source": account(db, source), "destination": account(db, destination)}
+        source_after = change_balance(db, source, -amount)
+        destination_after = change_balance(db, destination, amount)
+        result = {"source": source_after, "destination": destination_after}
         if key is not None:
             db.execute("INSERT INTO idempotency(key,request,response) VALUES(?,?,?)",
                        (key, request, json.dumps(result)))
